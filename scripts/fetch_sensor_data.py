@@ -9,7 +9,7 @@ Environment (GCS):
   GCS_BUCKET (default: rendalen-weather)
   GCS_OBJECT (default: rendalen/data.json)
   RENDALEN_GCS_CREDENTIALS — preferred locally: absolute or ~/ path to the service account JSON
-    (e.g. ~/Downloads/andershaf-87-37b021043f82.json). Uses that file only for this upload, so a
+    Uses that file only for this upload, so a
     wrong GOOGLE_APPLICATION_CREDENTIALS from another project does not break the run.
   GOOGLE_APPLICATION_CREDENTIALS — used by google-cloud-storage if RENDALEN_GCS_CREDENTIALS is unset;
     in CI use GCP_KEY via google-github-actions/auth instead.
@@ -25,15 +25,17 @@ Local output instead of GCS:
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from cognite.client import CogniteClient, ClientConfig
 from cognite.client.credentials import OAuthClientCredentials
 from cognite.client.data_classes.data_modeling import NodeId
 
 SPACE = "nydalen"
+MAX_MEASUREMENT_AGE = timedelta(minutes=30)
 
 _WIND_SUFFIXES = ("windstrength", "guststrength", "windangle", "gustangle")
 
@@ -106,29 +108,97 @@ def create_cognite_client() -> CogniteClient:
     return CogniteClient(config)
 
 
-def latest_measurement(datapoint) -> tuple[float | None, str | None]:
-    """SDK 7 returns a Datapoints list; SDK 8 returns a scalar LatestDatapoint."""
+def _valid_value(key: str, value) -> bool:
+    # Keep the numeric range and physical limits in sync with the dashboard.
+    if type(value) not in (int, float) or abs(value) > 2**53 - 1 or not math.isfinite(value):
+        return False
+    if key.endswith(("humidity", "battery_percent")):
+        return 0 <= value <= 100
+    if key.endswith(("windangle", "gustangle")):
+        return 0 <= value <= 360
+    if key.endswith(("windstrength", "guststrength", "co2", "noise")):
+        return value >= 0
+    if key.endswith("pressure"):
+        return value > 0
+    if key.endswith("temperature"):
+        return value >= -273.15
+    return True
+
+
+def _measurement_time(key: str, value, timestamp, now: datetime) -> datetime | None:
+    """Validate a complete numeric sample. Never infer its time from the export or host timezone."""
+    if not _valid_value(key, value):
+        return None
+    try:
+        if isinstance(timestamp, datetime) and timestamp.utcoffset() is not None:
+            measured_at = timestamp.astimezone(timezone.utc)
+        elif type(timestamp) in (int, float) and math.isfinite(timestamp):
+            measured_at = datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc)
+        else:
+            return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    return measured_at if measured_at <= now else None
+
+
+def latest_measurement(
+    datapoint, *, key: str = "", now: datetime | None = None
+) -> tuple[float | None, str | None]:
+    """SDK 7 returns paired lists. SDK 8 returns a scalar LatestDatapoint."""
+    if getattr(datapoint, "type", "numeric") != "numeric" or getattr(datapoint, "is_string", False):
+        return None, None
     value = getattr(datapoint, "value", None)
     timestamp = getattr(datapoint, "timestamp", None)
     if isinstance(value, (list, tuple)):
-        value = value[-1] if value else None
-    if isinstance(timestamp, (list, tuple)):
-        timestamp = timestamp[-1] if timestamp else None
-    if value is None:
+        if not value or not isinstance(timestamp, (list, tuple)) or len(value) != len(timestamp):
+            return None, None
+        value, timestamp = value[-1], timestamp[-1]
+
+    now = now or datetime.now(timezone.utc)
+    measured_at = _measurement_time(key, value, timestamp, now)
+    if measured_at is None:
         return None, None
-    if isinstance(timestamp, datetime):
-        return value, timestamp.astimezone(timezone.utc).isoformat()
-    if isinstance(timestamp, (int, float)):
-        return value, datetime.fromtimestamp(timestamp / 1000.0, tz=timezone.utc).isoformat()
-    return None, None
+    if now - measured_at > MAX_MEASUREMENT_AGE:
+        return None, measured_at.isoformat()
+    return value, measured_at.isoformat()
 
 
-def build_payload(client: CogniteClient) -> dict:
-    timeseries_node_ids: list[NodeId] = []
-    for ts_list in SENSORS.values():
-        for ts_ext_id in ts_list:
-            timeseries_node_ids.append(NodeId(SPACE, ts_ext_id))
+def _by_external_id(series) -> dict:
+    """Match both SDK responses by node, even if unknown series were omitted."""
+    result = {}
+    for dp in series:
+        node = getattr(dp, "instance_id", None)
+        if isinstance(node, NodeId) and node.space == SPACE:
+            key = node.external_id
+        elif isinstance(node, dict) and node.get("space") == SPACE:
+            key = node.get("externalId")
+        elif node is None:
+            key = getattr(dp, "external_id", None)
+        else:
+            continue
+        if isinstance(key, str):
+            result[key] = dp
+    return result
 
+
+def _history(key: str, dp, now: datetime) -> list[dict]:
+    # Use the SDK's parallel arrays directly. Misaligned arrays cannot be paired safely.
+    values = getattr(dp, "average", None)
+    timestamps = getattr(dp, "timestamp", None)
+    if not isinstance(values, (list, tuple)) or not isinstance(timestamps, (list, tuple)):
+        return []
+    if len(values) != len(timestamps):
+        return []
+    history = []
+    for value, timestamp in zip(values, timestamps):
+        measured_at = _measurement_time(key, value, timestamp, now)
+        if measured_at is not None:
+            history.append({"timestamp": measured_at.isoformat(), "value": value})
+    return history
+
+
+def build_payload(client: CogniteClient, *, now: datetime | None = None) -> dict:
+    timeseries_node_ids = [NodeId(SPACE, key) for keys in SENSORS.values() for key in keys]
     print(f"Fetching data for {len(timeseries_node_ids)} time series...")
     dp_list = client.time_series.data.retrieve(
         instance_id=timeseries_node_ids,
@@ -138,101 +208,92 @@ def build_payload(client: CogniteClient) -> dict:
         granularity="1h",
         ignore_unknown_ids=True,
     )
-    print(f"Fetched datapoints for {len(dp_list)} time series.")
     latest_points = client.time_series.data.retrieve_latest(
-        instance_id=timeseries_node_ids, ignore_unknown_ids=True,
+        instance_id=timeseries_node_ids, before="now", ignore_unknown_ids=True,
     )
-    latest_by_id = {dp.instance_id: dp for dp in latest_points}
-
-
-    result = {
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
-        "sensors": {},
-    }
-
+    history_by_id = _by_external_id(dp_list)
+    latest_by_id = _by_external_id(latest_points)
+    now = now or datetime.now(timezone.utc)
+    sensors = {}
     for asset, ts_list in SENSORS.items():
-        result["sensors"][asset] = {}
-        for ts_ext_id in ts_list:
-            dp = None
-            target = NodeId(SPACE, ts_ext_id)
-            for d in dp_list:
-                d_inst = getattr(d, "instance_id", None)
-                d_ext = getattr(d, "external_id", None)
-                if d_inst == target or (
-                    isinstance(d_inst, dict)
-                    and d_inst.get("space") == SPACE
-                    and d_inst.get("externalId") == ts_ext_id
-                ):
-                    dp = d
-                    break
-                if d_ext == ts_ext_id:
-                    dp = d
-                    break
-
-            latest_dp = latest_by_id.get(target)
-            latest_value, latest_at = latest_measurement(latest_dp)
-            if dp and len(dp) > 0:
-                history = []
-                for p in dp:
-                    val = getattr(p, "average", None)
-                    if val is not None:
-                        history.append(
-                            {
-                                "timestamp": datetime.fromtimestamp(
-                                    p.timestamp / 1000.0, tz=timezone.utc
-                                ).isoformat(),
-                                "value": val,
-                            }
-                        )
-                result["sensors"][asset][ts_ext_id] = {
-                    "latest": latest_value,
-                    "latestAt": latest_at,
-                    "history": history,
-                }
-            else:
-                result["sensors"][asset][ts_ext_id] = {
-                    "latest": latest_value,
-                    "latestAt": latest_at,
-                    "history": [],
-                }
-
-    return result
+        sensors[asset] = {}
+        for key in ts_list:
+            latest, latest_at = latest_measurement(latest_by_id.get(key), key=key, now=now)
+            if latest is None:
+                reason = f"stale (last measured {latest_at})" if latest_at else "missing or invalid"
+                print(f"{key}: {reason}", file=sys.stderr)
+            sensors[asset][key] = {
+                "latest": latest,
+                "latestAt": latest_at,
+                "history": _history(key, history_by_id.get(key), now),
+            }
+    return {"updatedAt": now.isoformat(), "sensors": sensors}
 
 
-def upload_gcs(payload: dict, bucket: str, object_name: str) -> None:
+def create_storage_client():
     from google.cloud import storage
 
-    body = json.dumps(payload, indent=2).encode("utf-8")
     cred_path = os.environ.get("RENDALEN_GCS_CREDENTIALS", "").strip()
     if cred_path:
-        cred_path = os.path.expanduser(cred_path)
-        if not os.path.isfile(cred_path):
-            print(f"RENDALEN_GCS_CREDENTIALS not found: {cred_path}", file=sys.stderr)
-            sys.exit(1)
-        client = storage.Client.from_service_account_json(cred_path)
-    else:
-        client = storage.Client()
-    blob = client.bucket(bucket).blob(object_name)
-    blob.cache_control = "public, max-age=300"
-    blob.upload_from_string(body, content_type="application/json; charset=utf-8")
-    print(f"Uploaded gs://{bucket}/{object_name} ({len(body)} bytes)")
+        return storage.Client.from_service_account_json(os.path.expanduser(cred_path))
+    return storage.Client()
+
+
+def checked_payload(client: CogniteClient) -> dict:
+    payload = build_payload(client)
+    metrics = [m for sensor in payload["sensors"].values() for m in sensor.values()]
+    fresh = sum(m["latest"] is not None for m in metrics)
+    print(f"Fresh measurements: {fresh}/{len(metrics)} at {payload['updatedAt']}")
+    if not fresh:
+        raise RuntimeError("No fresh measurements. Keeping the previous export.")
+    return payload
+
+
+def publish(client: CogniteClient, storage_client) -> dict:
+    bucket = storage_client.bucket(os.environ.get("GCS_BUCKET", "rendalen-weather"))
+    name = os.environ.get("GCS_OBJECT", "rendalen/data.json")
+    # Capture the generation BEFORE reading CDF. Never overwrite a competing
+    # publisher's completed run with the results of a slower, earlier query.
+    existing = bucket.get_blob(name)
+    generation = existing.generation if existing is not None else 0
+    payload = checked_payload(client)
+    body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    blob = bucket.blob(name)
+    blob.cache_control = "no-cache, max-age=0, must-revalidate"
+    blob.upload_from_string(
+        body, content_type="application/json; charset=utf-8", if_generation_match=generation,
+    )
+    print(f"Uploaded gs://{bucket.name}/{name} ({len(body)} bytes, generation {blob.generation})")
+
+    # Publish valid siblings even during a partial outage. A green run must
+    # still mean that each of the three dashboard temperatures was current.
+    missing = [
+        key for sensor in payload["sensors"].values() for key, metric in sensor.items()
+        if key.endswith("_temperature") and metric["latest"] is None
+    ]
+    if missing:
+        raise RuntimeError("Partial export uploaded. No fresh temperature for " + ", ".join(missing))
+    return {"updatedAt": payload["updatedAt"], "generation": blob.generation}
+
+
+def handle(client, secrets):
+    """Cognite Functions supplies a scoped client and private function secrets."""
+    from google.cloud import storage
+
+    credentials = json.loads(secrets["gcs-key"])
+    return publish(client, storage.Client.from_service_account_info(credentials))
 
 
 def main() -> None:
     client = create_cognite_client()
-    payload = build_payload(client)
-    body = json.dumps(payload, indent=2).encode("utf-8")
-
     if os.environ.get("RENDALEN_OUTPUT_LOCAL") == "1":
+        payload = checked_payload(client)
         out = os.environ.get("RENDALEN_OUTPUT_PATH", "data.json")
-        with open(out, "wb") as f:
-            f.write(body)
-        print(f"Wrote {out} ({len(body)} bytes)")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, allow_nan=False)
+        print(f"Wrote {out}")
         return
-
-    bucket = os.environ.get("GCS_BUCKET", "rendalen-weather")
-    object_name = os.environ.get("GCS_OBJECT", "rendalen/data.json")
-    upload_gcs(payload, bucket, object_name)
+    publish(client, create_storage_client())
 
 
 if __name__ == "__main__":

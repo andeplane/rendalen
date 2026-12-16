@@ -14,7 +14,7 @@ export interface SensorData {
 }
 
 export interface WeatherData {
-  updatedAt: string;
+  updatedAt: string | null;
   sensors: {
     ute: SensorData;
     kjøkkenet: SensorData;

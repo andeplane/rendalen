@@ -29,3 +29,9 @@ tmp
 *.njsproj
 *.sln
 *.sw?
+
+# Local Python environment and credentials
+.venv/
+__pycache__/
+.env
+gha-creds-*.json

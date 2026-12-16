@@ -2,8 +2,8 @@ name: Rendalen sensor data to GCS
 
 on:
   schedule:
-    # Every 5 minutes (UTC). GitHub may delay runs slightly under load.
-    - cron: "*/5 * * * *"
+    # Best-effort fallback until the independent publisher is verified.
+    - cron: "3-58/5 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,11 +11,13 @@ permissions:
 
 concurrency:
   group: rendalen-gcs
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   fetch-and-upload:
+    if: github.event_name == 'workflow_dispatch' || vars.RENDALEN_PUBLISHER != 'cdf'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     env:
       CDF_PROJECT: andershaf
       CDF_CLUSTER: api
@@ -34,11 +36,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
 
       - name: Install dependencies
         run: pip install -r scripts/requirements.txt
 
-      - name: Test latest-measurement compatibility
+      - name: Test measurement validation and publication
         run: python -m unittest discover -s tests -p test_export.py
 
       - name: Fetch from CDF and upload to GCS
