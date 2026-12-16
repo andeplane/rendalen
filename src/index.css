@@ -11,7 +11,7 @@
   --border: #e0d5c5;
   --text-primary: #3a2e20;
   --text-secondary: #7a6a55;
-  --text-muted: #a89880;
+  --text-muted: #766651;
   --accent: #5b8fc9;
   --accent-light: #e8f0fa;
   --high: #e05252;
@@ -78,6 +78,8 @@ body {
 .section-header {
   display: flex;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
   align-items: baseline;
   margin-bottom: 10px;
 }
@@ -98,7 +100,7 @@ body {
 /* Sensor grid */
 .sensor-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -106,7 +108,7 @@ body {
   background: var(--surface);
   border: 2px solid var(--border);
   border-radius: var(--radius);
-  padding: 14px 10px;
+  padding: 14px 5px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -142,7 +144,7 @@ body {
 }
 
 .sensor-card__temp {
-  font-size: 26px;
+  font-size: clamp(19px, 5.8vw, 26px);
   font-weight: 700;
   letter-spacing: -0.5px;
   color: var(--text-primary);
@@ -349,8 +351,9 @@ body {
 
 /* Responsive */
 @media (max-width: 360px) {
-  .sensor-card__temp {
-    font-size: 22px;
+  .trend-chart__header {
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .sensor-card__icon {
     font-size: 22px;

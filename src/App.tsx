@@ -1,14 +1,14 @@
-import { currentValue } from './freshness';
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { parseISO } from 'date-fns';
+import { currentValue, exportLabel, MAX_MEASUREMENT_AGE_MS, measurementTime } from './freshness';
+import { readWeather, SENSORS } from './weather';
+import { lazy, Suspense, useState, useEffect, useMemo, useCallback } from 'react';
 import type { WeatherData, SensorName, TimeRange, TrendChartMetric } from './types';
 import { getAvailableTrendMetrics, getSensorMetricKey } from './utils';
 import SensorCard from './components/SensorCard';
-import TrendChart from './components/TrendChart';
 import StatsTable from './components/StatsTable';
 import MetricsPanel from './components/MetricsPanel';
 
-const SENSORS: SensorName[] = ['ute', 'kjøkkenet', 'stua'];
+const TrendChart = lazy(() => import('./components/TrendChart'));
+
 const SENSOR_LABELS: Record<SensorName, string> = {
   ute: 'Ute',
   kjøkkenet: 'Kjøkkenet',
@@ -30,24 +30,63 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
+    let pending: AbortController | undefined;
     const load = async () => {
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      const timeout = setTimeout(() => controller.abort(), 30_000);
       try {
         const response = await fetch(DATA_JSON_URL, { cache: 'no-store', signal: controller.signal });
-        if (!response.ok) throw new Error('Kunne ikke laste data');
-        const next = await response.json() as WeatherData;
-        if (!next.sensors || !next.updatedAt) throw new Error('Ugyldige sensordata');
-        setData(next);
+        if (!response.ok) throw new Error();
+        const input: unknown = await response.json();
+        if (pending !== controller) return;
+        const receivedAt = Date.now();
+        setData(readWeather(input, receivedAt));
+        setNow(receivedAt);
         setError(null);
-      } catch (e) {
-        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Kunne ikke laste data');
+      } catch {
+        if (pending === controller) {
+          setNow(Date.now());
+          setError('Kunne ikke hente nye målinger. Prøver igjen automatisk.');
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    const resume = () => {
+      if (document.visibilityState === 'visible') {
+        setNow(Date.now());
+        void load();
       }
     };
     void load();
-    const refresh = setInterval(() => { void load(); }, 5 * 60 * 1000);
-    const tick = setInterval(() => setNow(Date.now()), 60 * 1000);
-    return () => { controller.abort(); clearInterval(refresh); clearInterval(tick); };
+    const refresh = setInterval(load, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      pending?.abort();
+      pending = undefined;
+      clearInterval(refresh);
+      document.removeEventListener('visibilitychange', resume);
+    };
   }, []);
+
+  // A card can expire between polls, even when the next request fails.
+  useEffect(() => {
+    if (!data) return;
+    let next = Infinity;
+    for (const sensor of Object.values(data.sensors)) {
+      for (const metric of Object.values(sensor)) {
+        const time = measurementTime(metric);
+        if (time !== null && metric.latest !== null && time + MAX_MEASUREMENT_AGE_MS >= now) {
+          next = Math.min(next, time + MAX_MEASUREMENT_AGE_MS + 1);
+        }
+      }
+    }
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()));
+    return () => clearTimeout(timer);
+  }, [data, now]);
 
   const selectedSensor = data?.sensors[selected];
 
@@ -77,7 +116,7 @@ export default function App() {
   if (error && !data) {
     return (
       <div className="app">
-        <div className="error-state">⚠️ {error}</div>
+        <div className="error-state">{error}</div>
       </div>
     );
   }
@@ -95,12 +134,8 @@ export default function App() {
       ? []
       : (data.sensors[selected]?.[getSensorMetricKey(selected, effectiveTrendMetric)]?.history ?? []);
 
-  const parsedSync = parseISO(data.updatedAt);
-  const updatedStr = Number.isFinite(parsedSync.getTime())
-    ? new Intl.DateTimeFormat('nb-NO', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Oslo' }).format(parsedSync)
-    : 'ukjent tidspunkt';
-  const stale = Object.values(data.sensors).some((sensor) =>
-    Object.values(sensor).some((metric) => currentValue(metric, now) === null));
+  const metrics = Object.values(data.sensors).flatMap((sensor) => Object.values(sensor));
+  const fresh = metrics.filter((metric) => currentValue(metric, now) !== null).length;
 
   return (
     <div className="app">
@@ -109,25 +144,33 @@ export default function App() {
           <div className="header__icon">🏡</div>
           <div className="header__text">
             <h1 className="header__title">Hytta Vær</h1>
-            <p className="header__sub">Rendalen · Sist synkronisert {updatedStr}</p>
+            <p className="header__sub">Rendalen · {exportLabel(data.updatedAt)}</p>
           </div>
         </header>
 
-        {(stale || error) && <p className="freshness-notice" role="status">
-          {error ? 'Kunne ikke synkronisere på nytt. ' : ''}
-          Målinger eldre enn 30 minutter skjules. Se «Sist målt» ved hver måling.
-        </p>}
+        {(fresh < metrics.length || error) && (
+          <div className="freshness-notice" role="status">
+            {error && <p>{error}</p>}
+            {fresh < metrics.length && (
+              <p>
+                <strong>{fresh === 0 ? 'Ingen ferske målinger.' : 'Noen målinger mangler.'}</strong>
+                {' '}Bare gyldige målinger fra de siste 30 minuttene vises som ferske.
+              </p>
+            )}
+          </div>
+        )}
 
         <section>
           <div className="section-header">
             <span className="section-header__title">SISTE MÅLINGER</span>
-            <span className="section-header__sub">REAL-TIME READINGS</span>
+            <span className="section-header__sub">{fresh} AV {metrics.length} FERSKE</span>
           </div>
           <div className="sensor-grid">
             {SENSORS.map((sensor) => (
               <SensorCard
                 key={sensor}
                 name={sensor}
+                now={now}
                 data={data.sensors[sensor]}
                 selected={selected === sensor}
                 onClick={() => selectSensor(sensor)}
@@ -139,21 +182,23 @@ export default function App() {
         <section>
           <div className="section-header">
             <span className="section-header__title">HISTORIKK & TRENDER</span>
-            <span className="section-header__sub">HISTORY & TRENDS</span>
+            <span className="section-header__sub">GJENNOMSNITT PER TIME</span>
           </div>
           <div className="chart-card">
-            <TrendChart
-              sensor={selected}
-              sensorLabel={SENSOR_LABELS[selected]}
-              sensorData={data.sensors[selected]}
-              timeRange={timeRange}
-              onTimeRangeChange={setTimeRange}
-              trendMetric={effectiveTrendMetric}
-              onTrendMetricChange={setTrendMetric}
-              availableTrendMetrics={availableTrendMetrics}
-              singleHistory={singleHistory}
-            />
-            <MetricsPanel data={data.sensors[selected]} />
+            <Suspense fallback={<div className="trend-chart__empty">Laster historikk…</div>}>
+              <TrendChart
+                sensor={selected}
+                sensorLabel={SENSOR_LABELS[selected]}
+                sensorData={data.sensors[selected]}
+                timeRange={timeRange}
+                onTimeRangeChange={setTimeRange}
+                trendMetric={effectiveTrendMetric}
+                onTrendMetricChange={setTrendMetric}
+                availableTrendMetrics={availableTrendMetrics}
+                singleHistory={singleHistory}
+              />
+            </Suspense>
+            <MetricsPanel now={now} data={data.sensors[selected]} />
           </div>
         </section>
 

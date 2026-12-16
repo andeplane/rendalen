@@ -1,0 +1,7 @@
+- externalId: rendalen-publisher
+  name: Rendalen weather publisher
+  runtime: py312
+  functionPath: ./handler.py
+  space: ${RENDALEN_FUNCTION_SPACE}
+  secrets:
+    gcs-key: '${RENDALEN_GCS_KEY}'

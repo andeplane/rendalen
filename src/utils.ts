@@ -1,13 +1,16 @@
 import type { DataPoint, SensorData, SensorName, TimeRange, TrendChartMetric, WindChartRow } from './types';
-import { format, subHours, subDays, subMonths, parseISO } from 'date-fns';
-import { nb } from 'date-fns/locale';
+import { subHours, subDays, subMonths, parseISO } from 'date-fns';
 
-/** Shared X-axis tick / row labels for trend charts. */
+const osloTime = { timeZone: 'Europe/Oslo', hour: '2-digit', minute: '2-digit' } as const;
+const trendDate = {
+  '24h': new Intl.DateTimeFormat('nb-NO', osloTime),
+  week: new Intl.DateTimeFormat('nb-NO', { ...osloTime, weekday: 'short' }),
+  month: new Intl.DateTimeFormat('nb-NO', { timeZone: 'Europe/Oslo', day: 'numeric', month: 'short' }),
+};
+
+/** Use the same cabin time zone on chart ticks, tooltips and measurement labels. */
 export function formatTrendChartXAxisLabel(timestamp: string, range: TimeRange): string {
-  const date = parseISO(timestamp);
-  if (range === '24h') return format(date, 'HH:mm', { locale: nb });
-  if (range === 'week') return format(date, 'EEE HH:mm', { locale: nb });
-  return format(date, 'd. MMM', { locale: nb });
+  return trendDate[range].format(parseISO(timestamp));
 }
 
 export function filterByTimeRange(history: DataPoint[], range: TimeRange): DataPoint[] {

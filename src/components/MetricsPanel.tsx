@@ -4,6 +4,7 @@ import { degreesToCompassNorwegian } from '../utils';
 
 interface Props {
   data: SensorData;
+  now: number;
 }
 
 const METRIC_CONFIG: Record<string, { label: string; unit: string; icon: string }> = {
@@ -16,7 +17,7 @@ const METRIC_CONFIG: Record<string, { label: string; unit: string; icon: string 
   windstrength: { label: 'Vind', unit: 'km/h', icon: '💨' },
   guststrength: { label: 'Vindkast', unit: 'km/h', icon: '🌬️' },
   windangle: { label: 'Vindretning', unit: '', icon: '🧭' },
-  gustangle: { label: 'Kast retning', unit: '', icon: '🧭' },
+  gustangle: { label: 'Kastretning', unit: '', icon: '🧭' },
 };
 
 function getMetricType(key: string): string {
@@ -26,7 +27,7 @@ function getMetricType(key: string): string {
   return '';
 }
 
-export default function MetricsPanel({ data }: Props) {
+export default function MetricsPanel({ data, now }: Props) {
   const entries = Object.entries(data).filter(([key]) => !key.endsWith('temperature'));
 
   return (
@@ -36,7 +37,7 @@ export default function MetricsPanel({ data }: Props) {
         const config = METRIC_CONFIG[type];
         if (!config) return null;
 
-        const value = currentValue(metric);
+        const value = currentValue(metric, now);
         const displayValue = value === null ? '—' :
           type === 'temperature'
             ? `${Math.round(value * 10) / 10}${config.unit}`
@@ -60,8 +61,8 @@ export default function MetricsPanel({ data }: Props) {
             <div className="metric-chip__content">
               <span className="metric-chip__label">{config.label}</span>
               <span className="metric-chip__value">{displayValue}</span>
-              {value === null && <span className="metric-chip__stale">Ingen ferske målinger</span>}
-              <span className="metric-chip__sync">{measurementLabel(metric)}</span>
+              {value === null && <span className="metric-chip__stale">Ikke oppdatert</span>}
+              <span className="metric-chip__sync">{measurementLabel(metric, now)}</span>
             </div>
           </div>
         );

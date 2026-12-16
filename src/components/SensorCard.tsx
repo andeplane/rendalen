@@ -5,6 +5,7 @@ import { degreesToCompassNorwegian, formatTemp, getTemperatureKey } from '../uti
 interface Props {
   name: SensorName;
   data: SensorData;
+  now: number;
   selected: boolean;
   onClick: () => void;
 }
@@ -15,11 +16,11 @@ const SENSOR_CONFIG: Record<SensorName, { label: string; icon: string }> = {
   stua: { label: 'Stua', icon: '🛋️' },
 };
 
-function uteWindSummary(data: SensorData): string | null {
+function uteWindSummary(data: SensorData, now: number): string | null {
   const speedEntry = Object.entries(data).find(([k]) => k.endsWith('_windstrength'));
   const angleEntry = Object.entries(data).find(([k]) => k.endsWith('_windangle'));
-  const speed = currentValue(speedEntry?.[1]);
-  const angle = currentValue(angleEntry?.[1]);
+  const speed = currentValue(speedEntry?.[1], now);
+  const angle = currentValue(angleEntry?.[1], now);
   if (typeof speed !== 'number' || Number.isNaN(speed)) {
     if (typeof angle !== 'number' || Number.isNaN(angle)) return null;
     return degreesToCompassNorwegian(angle);
@@ -31,24 +32,24 @@ function uteWindSummary(data: SensorData): string | null {
   return km;
 }
 
-export default function SensorCard({ name, data, selected, onClick }: Props) {
+export default function SensorCard({ name, data, now, selected, onClick }: Props) {
   const config = SENSOR_CONFIG[name];
   const tempKey = getTemperatureKey(name);
-  const temp = currentValue(data[tempKey]);
+  const temp = currentValue(data[tempKey], now);
   const humidityKey = `${name}_humidity`;
-  const humidity = currentValue(data[humidityKey]);
-  const windSummary = name === 'ute' ? uteWindSummary(data) : null;
+  const humidity = currentValue(data[humidityKey], now);
+  const windSummary = name === 'ute' ? uteWindSummary(data, now) : null;
 
   return (
-    <button className={`sensor-card ${selected ? 'sensor-card--selected' : ''}`} onClick={onClick}>
+    <button type="button" aria-pressed={selected} className={`sensor-card ${selected ? 'sensor-card--selected' : ''}`} onClick={onClick}>
       <div className="sensor-card__icon">{config.icon}</div>
       <div className="sensor-card__name">{config.label}</div>
       <div className="sensor-card__temp">{temp !== null ? formatTemp(temp) : '—'}</div>
+      <div className="sensor-card__sync">{measurementLabel(data[tempKey], now)}</div>
+      {temp === null && <div className="sensor-card__stale">Temperatur mangler</div>}
       {humidity !== null && (
         <div className="sensor-card__humidity">{Math.round(humidity)}% RH</div>
       )}
-      <div className="sensor-card__sync">{measurementLabel(data[tempKey])}</div>
-      {temp === null && <div className="sensor-card__stale">Ingen ferske målinger</div>}
       {windSummary !== null && <div className="sensor-card__wind">💨 {windSummary}</div>}
     </button>
   );

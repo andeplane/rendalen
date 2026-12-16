@@ -16,8 +16,8 @@ export default function StatsTable({ data }: Props) {
   return (
     <div className="stats-table-card">
       <div className="section-header">
-        <span className="section-header__title">24T & UKE HI/LO</span>
-        <span className="section-header__sub">SISTE DØGN & UKE</span>
+        <span className="section-header__title">TEMPERATUR</span>
+        <span className="section-header__sub">TIMEGJENNOMSNITT</span>
       </div>
       <table className="stats-table">
         <thead>
